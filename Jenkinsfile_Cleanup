@@ -1,0 +1,116 @@
+/*
+ * Build Cleanup Job - deletes builds of matching jobs between two dates.
+ *
+ * Parameters are declared in the pipeline, so run the job once (it may fail
+ * on the very first run while Jenkins registers the parameters), then use
+ * "Build with Parameters".
+ *
+ * The Jenkins API work lives in the shared library "build-cleanup-lib"
+ * (vars/buildCleanup.groovy). Register that library as a GLOBAL (trusted)
+ * library under Manage Jenkins -> System -> Global Trusted Pipeline Libraries,
+ * and no script approvals are needed.
+ */
+
+@Library('build-cleanup-lib') _
+
+pipeline {
+    agent any
+
+    options {
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+    }
+
+    parameters {
+        string(
+            name: 'JOB_PATTERN',
+            defaultValue: '',
+            description: 'Full job name/path to clean. Wildcards allowed: * and ?  ' +
+                         'Examples: "my-app", "team-a/my-app", "team-a/*", "team-a/*/release-*"'
+        )
+        string(
+            name: 'FROM_DATE',
+            defaultValue: '',
+            description: 'Delete builds started ON or AFTER this date (format yyyy-MM-dd, server time zone)'
+        )
+        string(
+            name: 'TO_DATE',
+            defaultValue: '',
+            description: 'Delete builds started ON or BEFORE this date (format yyyy-MM-dd, server time zone)'
+        )
+        string(
+            name: 'MINIMUM_BUILDS_TO_KEEP',
+            defaultValue: '5',
+            description: 'Always keep at least this many of the most recent builds per job (0 = no minimum)'
+        )
+        booleanParam(
+            name: 'KEEP_LAST_SUCCESSFUL',
+            defaultValue: true,
+            description: 'Never delete the last successful and last stable build of each job'
+        )
+        booleanParam(
+            name: 'DRY_RUN',
+            defaultValue: true,
+            description: 'Only list the builds that WOULD be deleted. Untick to really delete.'
+        )
+    }
+
+    stages {
+        stage('Validate parameters') {
+            steps {
+                script {
+                    if (!params.JOB_PATTERN?.trim()) {
+                        error 'JOB_PATTERN is required.'
+                    }
+                    if (params.JOB_PATTERN.trim() == '*' && !params.DRY_RUN) {
+                        echo 'WARNING: pattern "*" matches every job on this Jenkins.'
+                    }
+                    if (!(params.MINIMUM_BUILDS_TO_KEEP ==~ /^\d+$/)) {
+                        error 'MINIMUM_BUILDS_TO_KEEP must be a non-negative integer.'
+                    }
+                    def range = buildCleanup.parseRange(params.FROM_DATE, params.TO_DATE)
+                    if (range.from > range.to) {
+                        error 'FROM_DATE must not be after TO_DATE.'
+                    }
+                    echo "Job pattern : ${params.JOB_PATTERN.trim()}"
+                    echo "Date range  : ${params.FROM_DATE.trim()} 00:00:00 -> ${params.TO_DATE.trim()} 23:59:59 (server time zone)"
+                    echo "Keep latest : ${params.MINIMUM_BUILDS_TO_KEEP} build(s) per job"
+                    echo "Keep last good build: ${params.KEEP_LAST_SUCCESSFUL}"
+                    echo "Mode        : ${params.DRY_RUN ? 'DRY RUN (nothing will be deleted)' : 'DELETE'}"
+                }
+            }
+        }
+
+        stage('Cleanup builds') {
+            steps {
+                script {
+                    def range = buildCleanup.parseRange(params.FROM_DATE, params.TO_DATE)
+
+                    def result = buildCleanup.cleanup(
+                        params.JOB_PATTERN.trim(),
+                        range.from as long,
+                        range.to as long,
+                        params.MINIMUM_BUILDS_TO_KEEP as int,
+                        params.KEEP_LAST_SUCCESSFUL as boolean,
+                        params.DRY_RUN as boolean
+                    )
+
+                    result.log.each { echo it }
+
+                    def verb = params.DRY_RUN ? 'would be deleted' : 'deleted'
+                    def summary = "Jobs matched: ${result.jobs}, builds ${verb}: ${result.affected}, " +
+                                  "skipped (protected/running/locked): ${result.skipped}, failures: ${result.failed}"
+                    echo '=================================================='
+                    echo summary
+                    currentBuild.description = (params.DRY_RUN ? '[DRY RUN] ' : '') + summary
+
+                    if (result.jobs == 0) {
+                        unstable "No job matched pattern '${params.JOB_PATTERN}'."
+                    } else if (result.failed > 0) {
+                        unstable "${result.failed} build(s) could not be deleted. See log."
+                    }
+                }
+            }
+        }
+    }
+}
