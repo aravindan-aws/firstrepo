@@ -1,0 +1,76 @@
+
+This is the version without the email report, so it's missing the `EMAIL_TO` setting, the `reportText` variable and the `post` block. I explain it below by line range.
+
+## Header and imports (lines 1–17)
+- **1–11:** a comment explaining what the job does and that it needs script approval, because it uses Jenkins internals.
+- **13–15:** import the Jenkins classes the script uses:
+  - `Jenkins` is the server itself.
+  - `Job` is a job.
+  - `Run` is one build of a job.
+- **16–17:** import `SimpleDateFormat` for dates and `Pattern` for regular expressions.
+
+## Pipeline setup (lines 19–25)
+- **19–20:** `pipeline { agent any }` starts a declarative pipeline that can run on any available agent.
+- **22–25:** pipeline options.
+  - `disableConcurrentBuilds()` stops two cleanups from running at once.
+  - `buildDiscarder(... numToKeepStr: '30')` keeps only 30 builds of this cleanup job. It's the job's own housekeeping.
+
+## Parameters (lines 27–59)
+These are the form fields shown on **Build with Parameters**.
+- **28–33 `JOB_PATTERN`:** the job name or path to clean. It accepts `*` and `?` wildcards.
+- **34–43 `FROM_DATE` / `TO_DATE`:** the date range, as `yyyy-MM-dd` text.
+- **44–48 `MINIMUM_BUILDS_TO_KEEP`:** how many of the newest builds per job are always kept. It's a text field and is checked later.
+- **49–53 `KEEP_LAST_SUCCESSFUL`:** a checkbox, ticked by default. When ticked, the last successful and last stable builds are never deleted.
+- **54–58 `DRY_RUN`:** a checkbox, ticked by default. When ticked, the job only lists what it would delete.
+
+## Stage 1: Validate parameters (lines 62–85)
+- **65–67:** fail the build if `JOB_PATTERN` is empty.
+- **68–70:** print a warning if the pattern is `*` and the job will really delete.
+- **71–73:** fail unless `MINIMUM_BUILDS_TO_KEEP` is a whole number made only of digits.
+- **74:** call the `parseRange` helper. It fails the build if either date isn't a real `yyyy-MM-dd` date.
+- **75–77:** fail if the from date is after the to date.
+- **78–82:** print the settings so you can see what the run used.
+
+## Stage 2: Cleanup builds (lines 87–117)
+- **90:** parse the dates again into millisecond timestamps.
+- **92–99:** call `cleanupBuilds` with all the settings and store what it returns. The text values are converted to the right types with `as long`, `as int` and `as boolean`.
+- **101:** print each log line that the helper collected, one line per build.
+- **103–105:** build the summary line, using "would be deleted" in dry-run mode and "deleted" otherwise.
+- **106–108:** print the summary and also put it in the build's description on the Jenkins page.
+- **110–114:** mark the build unstable (yellow) if no job matched the pattern, or if any delete failed.
+
+## Helper functions
+The `@NonCPS` marker means "run this as plain Groovy, not as a pausable pipeline step". The Jenkins objects are not serializable, so the pipeline needs it to be able to pause and resume.
+
+**`parseRange` (lines 123–145)**
+- **126–127:** create a date parser that rejects impossible dates such as `2026-02-31`.
+- **130–139:** parse each date. If one is invalid, throw an error that names the field.
+- **140–143:** take the to date, add one day, then subtract one millisecond. That gives the very end of the to date, 23:59:59.999, so the whole day is included.
+- **144:** return the start of the from date and the end of the to date as numbers.
+
+**`globToRegex` (lines 147–162)**
+- It turns a wildcard pattern into a regular expression.
+- It goes through the pattern one character at a time. `*` becomes `.*` (any text), `?` becomes `.` (any one character), and every other character is quoted so it's matched literally.
+- Characters like `/` and `.` therefore don't act as special regex symbols.
+
+**`cleanupBuilds` (lines 164–227)**
+- **167–170:** set up the log list, the four counters, the compiled pattern and a date formatter for the log.
+- **172:** loop over every job on the Jenkins server, including jobs inside folders.
+- **173–175:** skip jobs whose full name (for example `Test-Folder/sample-job`) doesn't match the pattern.
+- **176–177:** count the matched job and write a heading for it in the log.
+- **179:** get the job's builds, newest first.
+- **180–181:** find the last successful and last stable build, but only if `KEEP_LAST_SUCCESSFUL` is ticked.
+- **183–186:** go through each build. Skip it silently if it started outside the date range.
+- **190–191:** build the label used in the log, such as `#44 (2026-12-17 07:54:07, FAILURE)`, and prepare a skip reason that starts empty.
+- **193–203:** check the protection rules in order and set a reason for the first one that applies:
+  - The build is still running.
+  - It's among the newest N builds, where `i` is its position from the newest.
+  - It's the last successful build.
+  - It's the last stable build.
+  - It's marked "Keep this build forever".
+- **205–209:** if a protection rule applied, count it as skipped, log the reason and move to the next build.
+- **211–213:** in dry-run mode, just log "would be deleted" and count it.
+- **214–223:** otherwise really call `b.delete()`. If that succeeds, log `DELETED`. If it throws an error, count a failure and log the reason, and the loop carries on with the next build.
+- **226:** return the log, the counters and the job count to the pipeline.
+
+One thing to know about line 195: the "newest N builds" rule counts all builds of the job, not just the ones in the date range. If you set it to 2, the two latest builds are kept even when they fall inside the range.
