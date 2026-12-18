@@ -1,0 +1,127 @@
+/*
+ * Shared library global variable: buildCleanup
+ *
+ * Location in the library repo:  vars/buildCleanup.groovy
+ *
+ * Usage from a Jenkinsfile:
+ *     @Library('build-cleanup-lib') _
+ *     def range  = buildCleanup.parseRange('2026-12-01', '2026-12-15')
+ *     def result = buildCleanup.cleanup('team-a/*', range.from, range.to, 5, true, true)
+ *
+ * Register the library as a GLOBAL (trusted) library under
+ * Manage Jenkins -> System -> Global Trusted Pipeline Libraries, so its code
+ * runs outside the Groovy sandbox and needs no "Script Approval".
+ */
+
+import jenkins.model.Jenkins
+import hudson.model.Job
+import hudson.model.Run
+import java.text.SimpleDateFormat
+import java.util.regex.Pattern
+
+// Returns [from: epochMillis (start of FROM day), to: epochMillis (end of TO day)]
+@NonCPS
+def parseRange(String fromStr, String toStr) {
+    def fmt = new SimpleDateFormat('yyyy-MM-dd')
+    fmt.setLenient(false)
+    Date fromDate
+    Date toDate
+    try {
+        fromDate = fmt.parse((fromStr ?: '').trim())
+    } catch (Exception e) {
+        throw new IllegalArgumentException("FROM_DATE '${fromStr}' is not a valid yyyy-MM-dd date")
+    }
+    try {
+        toDate = fmt.parse((toStr ?: '').trim())
+    } catch (Exception e) {
+        throw new IllegalArgumentException("TO_DATE '${toStr}' is not a valid yyyy-MM-dd date")
+    }
+    def cal = Calendar.getInstance()
+    cal.setTime(toDate)
+    cal.add(Calendar.DAY_OF_MONTH, 1)          // start of next day ...
+    long toEnd = cal.getTimeInMillis() - 1L    // ... minus 1 ms = 23:59:59.999 of TO_DATE
+    return [from: fromDate.getTime(), to: toEnd]
+}
+
+// Convert a simple glob (* and ?) to a full-match regex.
+@NonCPS
+def globToRegex(String glob) {
+    def sb = new StringBuilder()
+    for (int i = 0; i < glob.length(); i++) {
+        char c = glob.charAt(i)
+        if (c == '*') {
+            sb.append('.*')
+        } else if (c == '?') {
+            sb.append('.')
+        } else {
+            sb.append(Pattern.quote(String.valueOf(c)))
+        }
+    }
+    return Pattern.compile(sb.toString())
+}
+
+// All Jenkins API work lives in one @NonCPS method (Run/Job objects are not serializable).
+// Returns [log: [...lines], jobs: n, affected: n, skipped: n, failed: n]
+@NonCPS
+def cleanup(String pattern, long fromMs, long toMs, int minKeep, boolean keepLastGood, boolean dryRun) {
+    def log = []
+    int jobs = 0, affected = 0, skipped = 0, failed = 0
+    def regex = globToRegex(pattern)
+    def df = new SimpleDateFormat('yyyy-MM-dd HH:mm:ss')
+
+    for (Job job : Jenkins.get().getAllItems(Job.class)) {
+        if (!regex.matcher(job.getFullName()).matches()) {
+            continue
+        }
+        jobs++
+        log << "--- ${job.getFullName()} ---"
+
+        List<Run> builds = job.getBuilds().toList()      // newest first
+        Run lastSuccessful = keepLastGood ? job.getLastSuccessfulBuild() : null
+        Run lastStable     = keepLastGood ? job.getLastStableBuild() : null
+
+        for (int i = 0; i < builds.size(); i++) {
+            Run b = builds[i]
+            long ts = b.getTimeInMillis()
+            if (ts < fromMs || ts > toMs) {
+                continue                                  // outside the requested date range
+            }
+
+            String label = "#${b.getNumber()} (${df.format(new Date(ts))}, ${b.getResult() ?: 'RUNNING'})"
+            String reason = null
+
+            if (b.isBuilding()) {
+                reason = 'currently running'
+            } else if (i < minKeep) {
+                reason = "within the ${minKeep} most recent builds"
+            } else if (lastSuccessful != null && b.getNumber() == lastSuccessful.getNumber()) {
+                reason = 'last successful build'
+            } else if (lastStable != null && b.getNumber() == lastStable.getNumber()) {
+                reason = 'last stable build'
+            } else if (b.isKeepLog()) {
+                reason = 'marked "Keep this build forever"'
+            }
+
+            if (reason != null) {
+                skipped++
+                log << "  SKIP    ${label} - ${reason}"
+                continue
+            }
+
+            if (dryRun) {
+                affected++
+                log << "  DRY-RUN ${label} - would be deleted"
+            } else {
+                try {
+                    b.delete()
+                    affected++
+                    log << "  DELETED ${label}"
+                } catch (Exception e) {
+                    failed++
+                    log << "  FAILED  ${label} - ${e.message}"
+                }
+            }
+        }
+    }
+    return [log: log, jobs: jobs, affected: affected, skipped: skipped, failed: failed]
+}
